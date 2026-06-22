@@ -56,7 +56,7 @@
     <PackageVersion Include="NSubstitute" Version="5.3.0" />
     <PackageVersion Include="NSubstitute.Analyzers.CSharp" Version="1.0.17" />
     <PackageVersion Include="Pgvector" Version="0.3.2" />
-    <PackageVersion Include="Pgvector.EntityFrameworkCore" Version="0.2.2" />
+    <PackageVersion Include="Pgvector.EntityFrameworkCore" Version="0.3.0" />
     <!-- Version together with runtime -->
     <!-- Floor raised to 10.0.8 to satisfy AsadAli.Checkout.Sdk -> Microsoft.Extensions.Http 10.0.8
          (which requires these abstractions at >= 10.0.8). Forward bump within the same 10.0.x line. -->

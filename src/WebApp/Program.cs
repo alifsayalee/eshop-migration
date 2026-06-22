@@ -1,6 +1,9 @@
 ﻿using eShop.WebApp.Components;
 using eShop.ServiceDefaults;
 using eShop.WebApp.PayPal;
+using PayPalServerSdk;
+using PayPalServerSdk.Core.Authentication.OAuth2.ClientCredentials;
+using PayPalServerSdk.Servers;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -15,6 +18,23 @@ builder.Services.AddSession(options =>
 {
     options.Cookie.HttpOnly = true;
     options.Cookie.IsEssential = true;
+});
+
+// PayPal Server SDK client used by the checkout endpoints (UC1: create order + authorize). The SDK owns
+// OAuth token acquisition/refresh, retries and typed (de)serialization; credentials come from configuration
+// (user-secrets in development), never hardcoded. The SDK targets the PayPal Sandbox environment — the only
+// environment it models and the mandated target for all development and testing.
+var payPalConfig = builder.Configuration.GetSection("PayPal");
+PayPalEnvironmentGuard.EnsureSandbox(payPalConfig["Environment"]);
+
+builder.Services.AddPayPalServerSdkClient(options =>
+{
+    options.Environment = ServerEnvironment.Sandbox;
+    options.Oauth2 = new OAuth2ClientCredentials
+    {
+        ClientId = payPalConfig["ClientId"] ?? string.Empty,
+        ClientSecret = payPalConfig["ClientSecret"] ?? string.Empty,
+    };
 });
 
 builder.AddApplicationServices();

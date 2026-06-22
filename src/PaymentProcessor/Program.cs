@@ -1,3 +1,7 @@
+using PayPalServerSdk;
+using PayPalServerSdk.Core.Authentication.OAuth2.ClientCredentials;
+using PayPalServerSdk.Servers;
+
 var builder = WebApplication.CreateBuilder(args);
 
 builder.AddServiceDefaults();
@@ -18,8 +22,22 @@ builder.Services.AddHttpClient<IOrderingApiClient, OrderingApiClient>(client =>
     })
     .AddClientCredentialsToken("ServiceAuth");
 
-// HTTP client used to talk to the external PayPal REST API
-builder.Services.AddHttpClient("paypal");
+// PayPal Server SDK client. The SDK owns OAuth token acquisition/refresh, retries, per-attempt timeouts
+// and typed (de)serialization; credentials come from configuration (user-secrets in development), never
+// hardcoded. The SDK targets the PayPal Sandbox environment — the only environment it models — which is the
+// mandated target for all development and testing.
+var paymentConfig = builder.Configuration.GetSection(nameof(PaymentOptions));
+PayPalEnvironmentGuard.EnsureSandbox(paymentConfig["PayPalEnvironment"]);
+
+builder.Services.AddPayPalServerSdkClient(options =>
+{
+    options.Environment = ServerEnvironment.Sandbox;
+    options.Oauth2 = new OAuth2ClientCredentials
+    {
+        ClientId = paymentConfig["PayPalClientId"] ?? string.Empty,
+        ClientSecret = paymentConfig["PayPalClientSecret"] ?? string.Empty,
+    };
+});
 
 builder.Services.AddScoped<IPaymentService, PayPalPaymentService>();
 

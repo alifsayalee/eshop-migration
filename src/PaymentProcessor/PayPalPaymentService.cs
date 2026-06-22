@@ -1,27 +1,38 @@
 #nullable enable
 using System.Globalization;
-using System.Net;
-using System.Net.Http.Headers;
-using System.Net.Http.Json;
-using System.Text;
-using System.Text.Json.Serialization;
+using System.Text.Json;
+using PayPalServerSdk;
+using PayPalServerSdk.Core.ErrorResponse;
+using PayPalServerSdk.Core.Exceptions;
+using PayPalServerSdk.Errors;
+using PayPalServerSdk.Models;
+using PayPalServerSdk.Models.Enums;
 
 namespace eShop.PaymentProcessor;
 
+/// <summary>
+/// Settlement-side PayPal integration, implemented against the PayPal Server SDK
+/// (<see cref="PayPalServerSdkClient"/>). Covers the payment moment (UC2 capture, UC3 re-authorize) and
+/// the release of held funds when an order is cancelled before capture (UC4/UC5 void).
+/// The SDK owns OAuth token acquisition/refresh, retries, and typed (de)serialization; this class owns
+/// the business orchestration and the rule that PayPal failures never roll back eShop's order lifecycle.
+/// </summary>
 public sealed class PayPalPaymentService(
     IOrderingApiClient orderingApiClient,
-    IHttpClientFactory httpClientFactory,
+    PayPalServerSdkClient payPalClient,
     IOptionsMonitor<PaymentOptions> options,
     ILogger<PayPalPaymentService> logger) : IPaymentService
 {
+    // PayPal honors an authorization for 3 days; it remains valid (re-authorizable) for up to 29 days.
+    private const double HonorWindowDays = 3;
+    private const double ValidityWindowDays = 29;
+
     // UC2 + UC3: Capture the held authorization when stock is confirmed.
     public async Task<bool> ProcessPaymentAsync(int orderId, CancellationToken cancellationToken = default)
     {
         var settings = options.CurrentValue;
 
-        if (!settings.UsePayPal ||
-            string.IsNullOrWhiteSpace(settings.PayPalClientId) ||
-            string.IsNullOrWhiteSpace(settings.PayPalClientSecret))
+        if (!IsPayPalConfigured(settings))
         {
             logger.LogInformation("PayPal not configured; falling back to PaymentSucceeded flag for order {OrderId}", orderId);
             return settings.PaymentSucceeded;
@@ -40,85 +51,68 @@ public sealed class PayPalPaymentService(
             return settings.PaymentSucceeded;
         }
 
-        try
+        var authorizationId = order.PayPalAuthorizationId;
+
+        // UC3: inspect the held authorization and re-authorize if it has aged past the 3-day honor window.
+        var authorization = await GetAuthorizationAsync(authorizationId, orderId, cancellationToken);
+        if (authorization is null)
         {
-            var client = CreatePayPalClient(settings);
-            var accessToken = await GetAccessTokenAsync(client, settings, cancellationToken);
-            if (string.IsNullOrEmpty(accessToken))
+            logger.LogWarning("Could not retrieve PayPal authorization {AuthId} for order {OrderId}", authorizationId, orderId);
+            return false;
+        }
+
+        if (authorization.Status == AuthorizationStatus.Voided ||
+            authorization.Status == AuthorizationStatus.Captured)
+        {
+            logger.LogWarning("Authorization {AuthId} for order {OrderId} is already {Status}", authorizationId, orderId, authorization.Status?.Value);
+            return false;
+        }
+
+        if (TryGetAuthorizationAgeDays(authorization.CreateTime, out var ageDays))
+        {
+            if (ageDays >= ValidityWindowDays)
             {
-                logger.LogWarning("Could not obtain PayPal access token for order {OrderId}", orderId);
+                // Authorization expired — funds can no longer be secured. Treat as capture failure (UC3 → cancel path).
+                logger.LogWarning("Authorization {AuthId} for order {OrderId} has expired ({AgeDays:F1} days old)", authorizationId, orderId, ageDays);
                 return false;
             }
 
-            var authorizationId = order.PayPalAuthorizationId;
-
-            // UC3: inspect authorization age and re-authorize if past the 3-day honor window.
-            var authDetails = await GetAuthorizationAsync(client, accessToken, authorizationId, cancellationToken);
-            if (authDetails is null)
+            if (ageDays >= HonorWindowDays)
             {
-                logger.LogWarning("Could not retrieve PayPal authorization {AuthId} for order {OrderId}", authorizationId, orderId);
-                return false;
-            }
-
-            if (string.Equals(authDetails.Status, "VOIDED", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(authDetails.Status, "CAPTURED", StringComparison.OrdinalIgnoreCase))
-            {
-                logger.LogWarning("Authorization {AuthId} for order {OrderId} is already {Status}", authorizationId, orderId, authDetails.Status);
-                return false;
-            }
-
-            if (authDetails.CreateTime.HasValue)
-            {
-                var ageDays = (DateTime.UtcNow - authDetails.CreateTime.Value).TotalDays;
-
-                if (ageDays >= 29)
+                // UC3: Past the 3-day honor window — re-authorize to obtain a fresh hold before capturing.
+                logger.LogInformation("Authorization {AuthId} is {AgeDays:F1} days old; re-authorizing for order {OrderId}", authorizationId, ageDays, orderId);
+                var reauthKey = $"reauth-{orderId}-{authorizationId}";
+                var newAuthId = await ReauthorizeAsync(authorizationId, order.Total, settings.CurrencyCode, reauthKey, orderId, cancellationToken);
+                if (string.IsNullOrEmpty(newAuthId))
                 {
-                    // Authorization expired — cannot capture or re-authorize.
-                    logger.LogWarning("Authorization {AuthId} for order {OrderId} has expired ({AgeDays:F1} days old)", authorizationId, orderId, ageDays);
+                    logger.LogWarning("Re-authorization failed for order {OrderId}", orderId);
                     return false;
                 }
 
-                if (ageDays >= 3)
-                {
-                    // UC3: Past the 3-day honor window — re-authorize to get a fresh hold.
-                    logger.LogInformation("Authorization {AuthId} is {AgeDays:F1} days old; re-authorizing for order {OrderId}", authorizationId, ageDays, orderId);
-                    var reauthKey = $"reauth-{orderId}-{authorizationId}";
-                    var newAuthId = await ReauthorizeAsync(client, accessToken, authorizationId, order.Total, settings.CurrencyCode, reauthKey, cancellationToken);
-                    if (string.IsNullOrEmpty(newAuthId))
-                    {
-                        logger.LogWarning("Re-authorization failed for order {OrderId}", orderId);
-                        return false;
-                    }
-                    authorizationId = newAuthId;
-                    logger.LogInformation("Re-authorization succeeded. New authorization {AuthId} for order {OrderId}", authorizationId, orderId);
+                authorizationId = newAuthId;
+                logger.LogInformation("Re-authorization succeeded. New authorization {AuthId} for order {OrderId}", authorizationId, orderId);
 
-                    // UC3/§5: the refreshed authorization id must travel with the order so a
-                    // later void (UC4/UC5) releases the live hold rather than the stale one.
-                    await orderingApiClient.UpdatePayPalReferencesAsync(orderId, authorizationId, null, cancellationToken);
-                }
+                // UC3/§5: the refreshed authorization id must travel with the order so a later void
+                // (UC4/UC5) releases the live hold rather than the stale one.
+                await orderingApiClient.UpdatePayPalReferencesAsync(orderId, authorizationId, null, cancellationToken);
             }
-
-            // UC2: Capture the (possibly re-authorized) hold.
-            var captureKey = $"capture-{orderId}-{authorizationId}";
-            var captureId = await CaptureAuthorizationAsync(client, accessToken, authorizationId, captureKey, cancellationToken);
-            if (string.IsNullOrEmpty(captureId))
-            {
-                logger.LogWarning("PayPal capture for order {OrderId} did not complete", orderId);
-                return false;
-            }
-
-            logger.LogInformation("PayPal capture for order {OrderId} succeeded. CaptureId={CaptureId}", orderId, captureId);
-
-            // §5: record the capture id as the settlement reference on the order.
-            await orderingApiClient.UpdatePayPalReferencesAsync(orderId, null, captureId, cancellationToken);
-
-            return true;
         }
-        catch (Exception ex)
+
+        // UC2: Capture the (possibly re-authorized) hold.
+        var captureKey = $"capture-{orderId}-{authorizationId}";
+        var captureId = await CaptureAsync(authorizationId, captureKey, orderId, cancellationToken);
+        if (string.IsNullOrEmpty(captureId))
         {
-            logger.LogError(ex, "Error processing PayPal payment for order {OrderId}", orderId);
+            logger.LogWarning("PayPal capture for order {OrderId} did not complete", orderId);
             return false;
         }
+
+        logger.LogInformation("PayPal capture for order {OrderId} succeeded. CaptureId={CaptureId}", orderId, captureId);
+
+        // §5: record the capture id as the settlement reference on the order.
+        await orderingApiClient.UpdatePayPalReferencesAsync(orderId, null, captureId, cancellationToken);
+
+        return true;
     }
 
     // UC4 + UC5: Void the authorization when the order is cancelled before capture.
@@ -126,9 +120,7 @@ public sealed class PayPalPaymentService(
     {
         var settings = options.CurrentValue;
 
-        if (!settings.UsePayPal ||
-            string.IsNullOrWhiteSpace(settings.PayPalClientId) ||
-            string.IsNullOrWhiteSpace(settings.PayPalClientSecret))
+        if (!IsPayPalConfigured(settings))
         {
             return;
         }
@@ -140,172 +132,180 @@ public sealed class PayPalPaymentService(
             return;
         }
 
+        var voidKey = $"void-{orderId}-{order.PayPalAuthorizationId}";
+        await VoidAsync(order.PayPalAuthorizationId, voidKey, orderId, cancellationToken);
+    }
+
+    // ---- SDK call wrappers ----
+    // Each wrapper isolates a single PayPal operation so that a PayPal/network failure is logged with the
+    // PayPal-side detail and converted into a benign result (null / no-op) — it never propagates out to
+    // roll back or block eShop's order lifecycle.
+
+    // GET /v2/payments/authorizations/{id} — read status + age for UC3. (Safe GET: no idempotency key.)
+    private async Task<PaymentAuthorization?> GetAuthorizationAsync(string authorizationId, int orderId, CancellationToken ct)
+    {
         try
         {
-            var client = CreatePayPalClient(settings);
-            var accessToken = await GetAccessTokenAsync(client, settings, cancellationToken);
-            if (string.IsNullOrEmpty(accessToken))
-            {
-                logger.LogWarning("Could not obtain PayPal access token for void of order {OrderId}", orderId);
-                return;
-            }
-
-            var voidKey = $"void-{orderId}-{order.PayPalAuthorizationId}";
-            await VoidAuthorizationCoreAsync(client, accessToken, order.PayPalAuthorizationId, orderId, voidKey, cancellationToken);
+            return await payPalClient.Payments.GetAuthorizedPayment(authorizationId, null, null, ct);
+        }
+        catch (SdkException<GetAuthorizedPaymentError> ex)
+        {
+            logger.LogWarning("PayPal get-authorization failed for order {OrderId} (authorization {AuthId}): {Detail}",
+                orderId, authorizationId, DescribeError(ex.Error.TryGetError(out var e), e, ex.Error));
+            return null;
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Error voiding PayPal authorization for order {OrderId}", orderId);
+            logger.LogError(ex, "Error retrieving PayPal authorization {AuthId} for order {OrderId}", authorizationId, orderId);
+            return null;
         }
     }
 
-    // ---- private helpers ----
-
-    private HttpClient CreatePayPalClient(PaymentOptions settings)
+    // POST /v2/payments/authorizations/{id}/reauthorize — UC3. Returns the new authorization id, or null.
+    private async Task<string?> ReauthorizeAsync(
+        string authorizationId, decimal amount, string currencyCode, string requestId, int orderId, CancellationToken ct)
     {
-        var client = httpClientFactory.CreateClient("paypal");
-        var baseUrl = settings.PayPalEnvironment?.Equals("Live", StringComparison.OrdinalIgnoreCase) == true
-            ? "https://api-m.paypal.com"
-            : "https://api-m.sandbox.paypal.com";
-        client.BaseAddress ??= new Uri(baseUrl);
-        return client;
-    }
-
-    private static async Task<string?> GetAccessTokenAsync(
-        HttpClient client, PaymentOptions settings, CancellationToken ct)
-    {
-        var credentials = Convert.ToBase64String(
-            Encoding.ASCII.GetBytes($"{settings.PayPalClientId}:{settings.PayPalClientSecret}"));
-
-        using var request = new HttpRequestMessage(HttpMethod.Post, "/v1/oauth2/token");
-        request.Headers.Authorization = new AuthenticationHeaderValue("Basic", credentials);
-        request.Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["grant_type"] = "client_credentials" });
-
-        var response = await client.SendAsync(request, ct);
-        if (!response.IsSuccessStatusCode) return null;
-
-        var payload = await response.Content.ReadFromJsonAsync<PayPalTokenResponse>(cancellationToken: ct);
-        return payload?.AccessToken;
-    }
-
-    // GET /v2/payments/authorizations/{id} — used to check age for UC3.
-    private static async Task<PayPalAuthorizationDetails?> GetAuthorizationAsync(
-        HttpClient client, string accessToken, string authorizationId, CancellationToken ct)
-    {
-        using var request = new HttpRequestMessage(HttpMethod.Get, $"/v2/payments/authorizations/{authorizationId}");
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
-
-        var response = await client.SendAsync(request, ct);
-        if (!response.IsSuccessStatusCode) return null;
-
-        return await response.Content.ReadFromJsonAsync<PayPalAuthorizationDetails>(cancellationToken: ct);
-    }
-
-    // POST /v2/payments/authorizations/{id}/reauthorize — UC3.
-    private static async Task<string?> ReauthorizeAsync(
-        HttpClient client, string accessToken, string authorizationId,
-        decimal amount, string currencyCode, string requestId, CancellationToken ct)
-    {
-        using var request = new HttpRequestMessage(HttpMethod.Post, $"/v2/payments/authorizations/{authorizationId}/reauthorize");
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
-        // §3.2 idempotency: a retry with the same key never places a second hold.
-        request.Headers.Add("PayPal-Request-Id", requestId);
-        request.Content = JsonContent.Create(new
+        try
         {
-            amount = new
+            // Reauthorize for the order's full amount in the configured currency.
+            var body = new ReauthorizeRequest
             {
-                currency_code = currencyCode,
-                value = amount.ToString("F2", CultureInfo.InvariantCulture)
+                Amount = new Money
+                {
+                    CurrencyCode = currencyCode,
+                    Value = amount.ToString("F2", CultureInfo.InvariantCulture),
+                },
+            };
+
+            // §3.2 idempotency: the stable requestId ensures a retry never places a second hold.
+            var result = await payPalClient.Payments.ReauthorizePayment(authorizationId, requestId, null, body, ct: ct);
+            return result.Id;
+        }
+        catch (SdkException<ReauthorizePaymentError> ex)
+        {
+            logger.LogWarning("PayPal reauthorize failed for order {OrderId} (authorization {AuthId}): {Detail}",
+                orderId, authorizationId, DescribeError(ex.Error.TryGetError(out var e), e, ex.Error));
+            return null;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Error re-authorizing PayPal authorization {AuthId} for order {OrderId}", authorizationId, orderId);
+            return null;
+        }
+    }
+
+    // POST /v2/payments/authorizations/{id}/capture — UC2. Returns the capture id only when COMPLETED.
+    private async Task<string?> CaptureAsync(string authorizationId, string requestId, int orderId, CancellationToken ct)
+    {
+        try
+        {
+            // §3.2 idempotency: the stable requestId ensures a retry never captures twice.
+            // Full capture for the authorized amount → null body (eShop has no partial-capture notion).
+            var capture = await payPalClient.Payments.CaptureAuthorizedPayment(authorizationId, null, requestId, null, null, ct: ct);
+            return capture.Status == CaptureStatus.Completed ? capture.Id : null;
+        }
+        catch (SdkException<CaptureAuthorizedPaymentError> ex)
+        {
+            logger.LogWarning("PayPal capture failed for order {OrderId} (authorization {AuthId}): {Detail}",
+                orderId, authorizationId, DescribeError(ex.Error.TryGetError(out var e), e, ex.Error));
+            return null;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Error capturing PayPal authorization {AuthId} for order {OrderId}", authorizationId, orderId);
+            return null;
+        }
+    }
+
+    // POST /v2/payments/authorizations/{id}/void — UC4/UC5. Failures never block eShop's cancellation.
+    private async Task VoidAsync(string authorizationId, string requestId, int orderId, CancellationToken ct)
+    {
+        try
+        {
+            // §3.2 idempotency: the stable requestId ensures a retry never voids twice.
+            await payPalClient.Payments.VoidPayment(authorizationId, null, null, requestId, ct: ct);
+            logger.LogInformation("Voided PayPal authorization {AuthId} for order {OrderId}", authorizationId, orderId);
+        }
+        catch (SdkException<VoidPaymentError> ex)
+        {
+            // PayPal returns 422 UNPROCESSABLE_ENTITY when the authorization can no longer be voided (already
+            // voided or captured) — idempotent, nothing to do. Note 422 maps to the typed Error accessor, not
+            // RawError, so it must be read via TryGetError rather than TryGetRawError.
+            if (ex.Error.TryGetError(out var err))
+            {
+                if (string.Equals(err.Name, "UNPROCESSABLE_ENTITY", StringComparison.OrdinalIgnoreCase))
+                {
+                    logger.LogInformation("Authorization {AuthId} for order {OrderId} was already voided or captured", authorizationId, orderId);
+                }
+                else
+                {
+                    logger.LogWarning("PayPal void failed for order {OrderId} (authorization {AuthId}): {Detail}",
+                        orderId, authorizationId, DescribeError(true, err, ex.Error));
+                }
+
+                return;
             }
-        });
 
-        var response = await client.SendAsync(request, ct);
-        if (!response.IsSuccessStatusCode) return null;
-
-        var payload = await response.Content.ReadFromJsonAsync<PayPalReauthorizeResponse>(cancellationToken: ct);
-        return payload?.Id;
-    }
-
-    // POST /v2/payments/authorizations/{id}/capture — UC2. Returns the capture id when COMPLETED.
-    private static async Task<string?> CaptureAuthorizationAsync(
-        HttpClient client, string accessToken, string authorizationId, string requestId, CancellationToken ct)
-    {
-        using var request = new HttpRequestMessage(HttpMethod.Post, $"/v2/payments/authorizations/{authorizationId}/capture");
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
-        // §3.2 idempotency: a retry with the same key never captures twice.
-        request.Headers.Add("PayPal-Request-Id", requestId);
-        request.Content = JsonContent.Create(new { });
-
-        var response = await client.SendAsync(request, ct);
-        if (!response.IsSuccessStatusCode) return null;
-
-        var payload = await response.Content.ReadFromJsonAsync<PayPalCaptureResponse>(cancellationToken: ct);
-        return string.Equals(payload?.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase) ? payload?.Id : null;
-    }
-
-    // POST /v2/payments/authorizations/{id}/void — UC4/UC5.
-    private async Task VoidAuthorizationCoreAsync(
-        HttpClient client, string accessToken, string authorizationId, int orderId, string requestId, CancellationToken ct)
-    {
-        using var request = new HttpRequestMessage(HttpMethod.Post, $"/v2/payments/authorizations/{authorizationId}/void");
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
-        // §3.2 idempotency: a retry with the same key never voids twice.
-        request.Headers.Add("PayPal-Request-Id", requestId);
-
-        var response = await client.SendAsync(request, ct);
-
-        if (response.StatusCode == HttpStatusCode.UnprocessableEntity)
+            logger.LogWarning("PayPal void failed for order {OrderId} (authorization {AuthId}): {Detail}",
+                orderId, authorizationId, DescribeError(false, null, ex.Error));
+        }
+        catch (JsonException)
         {
-            // Already voided or captured — idempotent, nothing to do.
-            logger.LogInformation("Authorization {AuthId} for order {OrderId} was already voided or captured", authorizationId, orderId);
-            return;
+            // A successful void returns 204 No Content with an empty body, but the SDK models the response as
+            // PaymentAuthorization JSON and throws while deserializing the empty body. This is only reachable on
+            // a 2xx status (a non-2xx throws SdkException<VoidPaymentError> before the success body is read), so
+            // for void it unambiguously means the hold was released — treat it as success.
+            logger.LogInformation("Voided PayPal authorization {AuthId} for order {OrderId}", authorizationId, orderId);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Error voiding PayPal authorization {AuthId} for order {OrderId}", authorizationId, orderId);
+        }
+    }
+
+    // ---- helpers ----
+
+    private static bool IsPayPalConfigured(PaymentOptions settings) =>
+        settings.UsePayPal &&
+        !string.IsNullOrWhiteSpace(settings.PayPalClientId) &&
+        !string.IsNullOrWhiteSpace(settings.PayPalClientSecret);
+
+    // PayPal's create_time is an ISO-8601 string on the SDK model; parse it to compute the hold's age.
+    private static bool TryGetAuthorizationAgeDays(string? createTime, out double ageDays)
+    {
+        ageDays = 0;
+        if (string.IsNullOrWhiteSpace(createTime))
+        {
+            return false;
         }
 
-        if (!response.IsSuccessStatusCode)
+        if (!DateTimeOffset.TryParse(
+                createTime, CultureInfo.InvariantCulture,
+                DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var created))
         {
-            var body = await response.Content.ReadAsStringAsync(ct);
-            logger.LogWarning("PayPal void failed for order {OrderId}: {Status} {Body}", orderId, response.StatusCode, body);
-            return;
+            return false;
         }
 
-        logger.LogInformation("Voided PayPal authorization {AuthId} for order {OrderId}", authorizationId, orderId);
+        ageDays = (DateTimeOffset.UtcNow - created).TotalDays;
+        return true;
     }
 
-    // ---- response DTOs ----
-
-    private sealed class PayPalTokenResponse
+    // Formats a PayPal SDK error for a single log line (Gate 4: correlation id on failure). Prefers the typed
+    // PayPal Error — which carries the debug_id correlation id — and falls back to the raw response body/status.
+    // The typed accessor is read in the concrete catch and passed in, because TryGetError lives on the
+    // per-operation error type, not on the ApiError base.
+    private static string DescribeError(bool gotTyped, Error? typed, ApiError error)
     {
-        [JsonPropertyName("access_token")]
-        public string AccessToken { get; init; } = string.Empty;
-    }
+        if (gotTyped && typed is not null)
+        {
+            return $"{typed.Name}: {typed.Message} (debug_id={typed.DebugId})";
+        }
 
-    private sealed class PayPalAuthorizationDetails
-    {
-        [JsonPropertyName("id")]
-        public string? Id { get; init; }
+        if (error.TryGetRawError(out var raw))
+        {
+            return $"HTTP {(int)raw.StatusCode}: {raw.ReadAsString()}";
+        }
 
-        [JsonPropertyName("status")]
-        public string? Status { get; init; }
-
-        [JsonPropertyName("create_time")]
-        public DateTime? CreateTime { get; init; }
-
-        [JsonPropertyName("expiration_time")]
-        public DateTime? ExpirationTime { get; init; }
-    }
-
-    private sealed class PayPalReauthorizeResponse
-    {
-        [JsonPropertyName("id")]
-        public string? Id { get; init; }
-    }
-
-    private sealed class PayPalCaptureResponse
-    {
-        [JsonPropertyName("id")]
-        public string? Id { get; init; }
-
-        [JsonPropertyName("status")]
-        public string? Status { get; init; }
+        return error.ToString() ?? "unknown PayPal error";
     }
 }
